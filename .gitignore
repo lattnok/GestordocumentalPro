@@ -1,0 +1,21 @@
+# Binarios generados
+*.exe
+*.dll
+*.bak
+
+# Temporales, pruebas y logs
+*.log
+tmp/
+temp/
+*_test/
+vigencia_*/
+topos_*/
+
+# Metadatos de Windows
+Thumbs.db
+desktop.ini
+
+# IDE / editores
+.vs/
+.vscode/
+.idea/
