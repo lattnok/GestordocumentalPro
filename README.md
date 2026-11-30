@@ -9,8 +9,8 @@ Versión actual: **9.17** (`9.17.0.0` en el ejecutable).
 ## Estructura
 
 - `archivos bat/Organizador.ps1`: fuente usada para compilar el ejecutable.
-- `Organizador.ps1`: copia sincronizada en la raíz.
-- `archivos bat/Actualizar-Version.ps1`: sincroniza la versión, valida sintaxis, respalda y compila.
+- `Organizador.ps1`: copia generada automáticamente en la raíz. No editar a mano.
+- `archivos bat/Actualizar-Version.ps1`: copia el fuente completo a la raíz, sincroniza la versión, valida sintaxis, respalda y compila.
 - `archivos bat/JPS.ico`: icono del ejecutable.
 - `procesar_topos.py`: referencia original de TOPOS. No se modifica ni se usa en runtime.
 
@@ -29,11 +29,12 @@ powershell -NoProfile -ExecutionPolicy Bypass -File 'archivos bat\Actualizar-Ver
 
 El script:
 
-1. Actualiza `$script:VersionApp` en ambos `.ps1`.
-2. Valida que no haya errores de sintaxis.
-3. Cierra instancias abiertas de `GestorDocumentalPro`.
-4. Crea un respaldo con timestamp del ejecutable anterior.
-5. Genera `archivos bat\GestorDocumentalPro.exe` con las DLL incrustadas.
+1. Copia `archivos bat\Organizador.ps1` a `Organizador.ps1`.
+2. Actualiza `$script:VersionApp` en ambos `.ps1`.
+3. Valida que no haya errores de sintaxis.
+4. Cierra instancias abiertas de `GestorDocumentalPro`.
+5. Crea un respaldo con timestamp del ejecutable anterior.
+6. Genera `archivos bat\GestorDocumentalPro.exe` con las DLL incrustadas.
 
 El ejecutable generado **no se versiona** en Git.
 
@@ -45,6 +46,16 @@ Al activar la vigilancia se hace un barrido inicial del árbol existente.
 - Si no tiene `PT...`: se crea `Rev_<sufijo>` y se mueven ahí todos los archivos sueltos de la raíz.
 - Sufijo completo: `_0` → `Rev_0`, `_B` → `Rev_B`, `_B_0` → `Rev_B_0`.
 - El nombre final de TOPOS es exactamente el nombre de la carpeta.
+
+## Registro de vigilancia
+
+Los movimientos se registran en:
+
+```text
+%TEMP%\GDP_Vigilancia.log
+```
+
+Incluye activación, detención, creación de `Rev_<sufijo>`, archivos movidos, procesamientos TOPOS y errores. Si supera 1 MB se rota a `GDP_Vigilancia.log.old`.
 
 ## Licencia
 

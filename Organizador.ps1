@@ -2,102 +2,168 @@
 Add-Type -AssemblyName System.Drawing
 [void][System.Reflection.Assembly]::LoadWithPartialName('Microsoft.VisualBasic')
 
-# Versión visible de la app. Se incrementa con cada cambio.
+# Versión visible de la app. Se incrementa con cada cambio (NO confundir con GDP94, marca de licencia).
 $script:VersionApp = '9.17'
 
 # ==========================================
-# 🔒 LÓGICA DEL SISTEMA DE LICENCIAS
+# SISTEMA DE LICENCIAS ENDURECIDO
 # ==========================================
-$global:ClavePrueba     = "TRIAL-1M"
-$global:ClaveTresMeses  = "RENOVAR-3M"
-$global:ClaveDoceMeses  = "POLCURA"
-$global:ClavePermanente = "KSIORO"
-
 $global:RutaRegistro = "HKCU:\Software\GestorDocumentalPro"
+$global:AvisoLicencia = ""
+
+# Marca de version y secreto HMAC (las claves en claro NO van en el .exe)
+$script:MarcaLic = "GDP94"
+$script:SecretoHMAC = [System.Text.Encoding]::UTF8.GetBytes("JPS|GDP|2026|#kQ9zLmW")
+
+# Tabla de claves validas: solo el HASH SHA256 de cada clave
+$script:TablaClaves = @{
+    "42bd2180b6d2ea239df9c13f9c1c87214d8d856b816bc70a314a7017beb4ccff" = @{ Tipo = "Prueba (1 Mes)";  Meses = 1;  EsPrueba = $true;  Permanente = $false }
+    "52501d47c4c22562b700205c3764f367c00f4954001da64307a144e590c2e9c6" = @{ Tipo = "Basica (3 Meses)"; Meses = 3;  EsPrueba = $false; Permanente = $false }
+    "4d4de441026167c6aec21d93378a5b764274d10ef9989be9e31a481fb1f3359c" = @{ Tipo = "VIP (12 Meses)";   Meses = 12; EsPrueba = $false; Permanente = $false }
+    "95d1280b8b088179caba7a5dbe74c12945821bea834e37266eb0a4d4f22abe70" = @{ Tipo = "PERMANENTE";       Meses = 0;  EsPrueba = $false; Permanente = $true }
+}
+
+function Get-HashTexto([string]$texto) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($script:MarcaLic + "|" + $texto)
+        return (($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString("x2") }) -join "")
+    } finally { $sha.Dispose() }
+}
+
+function Get-IdMaquina {
+    $guid = (Get-ItemProperty -Path "HKLM:\SOFTWARE\Microsoft\Cryptography" -Name "MachineGuid" -ErrorAction SilentlyContinue).MachineGuid
+    if (-not $guid) { $guid = [System.Environment]::MachineName }
+    return (Get-HashTexto $guid)
+}
+
+function Firmar-Payload([string]$payload) {
+    $hmac = New-Object System.Security.Cryptography.HMACSHA256
+    try {
+        $hmac.Key = $script:SecretoHMAC
+        return [Convert]::ToBase64String($hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($payload)))
+    } finally { $hmac.Dispose() }
+}
+
+function Leer-PayloadGuardado {
+    # Devuelve los datos de licencia o $null si fueron manipulados
+    if (-not (Test-Path -LiteralPath $global:RutaRegistro)) { return $null }
+    $regDatos = Get-ItemProperty -Path $global:RutaRegistro -Name "Datos" -ErrorAction SilentlyContinue
+    $regFirma = Get-ItemProperty -Path $global:RutaRegistro -Name "Firma" -ErrorAction SilentlyContinue
+    if ($null -eq $regDatos -or $null -eq $regDatos.Datos) { return $null }
+    if ($null -eq $regFirma -or $null -eq $regFirma.Firma) { return $null }
+    # Verificar firma HMAC: cualquier edicion manual la invalida
+    if ((Firmar-Payload $regDatos.Datos) -ne $regFirma.Firma) { return $null }
+    $partes = $regDatos.Datos.Split("|")
+    if ($partes.Count -ne 5 -or $partes[0] -ne "v1") { return $null }
+    # Verificar amarre a esta maquina: copiar el registro a otro PC no funciona
+    if ($partes[3] -ne (Get-IdMaquina)) { return $null }
+    return @{ Tipo = $partes[1]; VencimientoTexto = $partes[2]; PruebaUsada = ($partes[4] -eq "SI") }
+}
+
+function Nueva-LicenciaInvalida {
+    return (New-Object PSObject -Property @{ Estado = "No Activado"; Vencimiento = [datetime]"2000-01-01"; Permanente = $false })
+}
 
 function Leer-Licencia {
-    $estado = "No Activado"
+    $global:AvisoLicencia = ""
+
+    $datos = Leer-PayloadGuardado
+
+    if ($null -eq $datos) {
+        if (Test-Path -LiteralPath $global:RutaRegistro) {
+            $regDatos = Get-ItemProperty -Path $global:RutaRegistro -Name "Datos" -ErrorAction SilentlyContinue
+            if ($null -ne $regDatos -and $null -ne $regDatos.Datos) {
+                $global:AvisoLicencia = "Se detecto que la informacion de la licencia fue modificada o copiada ilegitimamente.`nLa licencia actual no es valida."
+            }
+        }
+        return (Nueva-LicenciaInvalida)
+    }
+
+    # --- Anti-rollback: la fecha del sistema no puede retroceder ---
+    $hoy = Get-Date
+    $regSello = Get-ItemProperty -Path $global:RutaRegistro -Name "SelloFecha" -ErrorAction SilentlyContinue
+    if ($null -eq $regSello -or $null -eq $regSello.SelloFecha) {
+        $global:AvisoLicencia = "La proteccion de la licencia fue alterada (sello de fecha ausente).`nLa licencia actual no es valida."
+        return (Nueva-LicenciaInvalida)
+    }
+    $sello = $hoy
+    try { $sello = [datetime]::ParseExact($regSello.SelloFecha, "yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture) } catch {
+        $global:AvisoLicencia = "La proteccion de la licencia fue alterada (sello de fecha invalido).`nLa licencia actual no es valida."
+        return (Nueva-LicenciaInvalida)
+    }
+    if ($hoy.Date -lt $sello.Date.AddDays(-3)) {
+        $global:AvisoLicencia = "Se detecto un retroceso en la fecha del sistema.`nPor seguridad, la licencia fue bloqueada. Corrige la fecha y vuelve a activar."
+        return (Nueva-LicenciaInvalida)
+    }
+    if ($hoy.Date -gt $sello.Date) {
+        New-ItemProperty -Path $global:RutaRegistro -Name "SelloFecha" -Value $hoy.ToString("yyyy-MM-dd") -PropertyType String -Force | Out-Null
+    }
+
+    $estado = $datos.Tipo
     $vencimiento = [datetime]"2000-01-01"
     $esPermanente = $false
 
-    $existeRegistro = Test-Path -LiteralPath $global:RutaRegistro
-    if ($existeRegistro) {
-        $regVencimiento = Get-ItemProperty -Path $global:RutaRegistro -Name "Vencimiento" -ErrorAction SilentlyContinue
-        $regTipo = Get-ItemProperty -Path $global:RutaRegistro -Name "Tipo" -ErrorAction SilentlyContinue
-
-        if ($null -ne $regVencimiento -and $null -ne $regVencimiento.Vencimiento) {
-            if ($regVencimiento.Vencimiento -eq "PERMANENTE") {
-                $esPermanente = $true
-                $estado = "Permanente"
-            } else {
-                try { $vencimiento = [datetime]($regVencimiento.Vencimiento) } catch { }
-                if ($null -ne $regTipo -and $null -ne $regTipo.Tipo) { $estado = $regTipo.Tipo } else { $estado = "Activa" }
-            }
-        }
+    if ($datos.VencimientoTexto -eq "PERMANENTE") {
+        $esPermanente = $true
+        $estado = "Permanente"
+    } else {
+        try { $vencimiento = [datetime]::ParseExact($datos.VencimientoTexto, "yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture) } catch { }
     }
-    
-    $objLicencia = New-Object PSObject -Property @{ Estado=$estado; Vencimiento=$vencimiento; Permanente=$esPermanente }
-    return $objLicencia
+
+    return (New-Object PSObject -Property @{ Estado = $estado; Vencimiento = $vencimiento; Permanente = $esPermanente })
 }
 
 function Procesar-Clave ($intentoClave) {
-    $fechaActual = Get-Date
-    $valorRegistro = ""
-    $tipoRegistro = ""
-    $mensajeExito = ""
+    $hashIngresado = Get-HashTexto $intentoClave.Trim()
+    if (-not $script:TablaClaves.ContainsKey($hashIngresado)) { return $false }
 
+    $plan = $script:TablaClaves[$hashIngresado]
+    $fechaActual = Get-Date
+
+    # Leer estado previo (para prueba usada y para no perder dias al renovar)
     $pruebaUsada = $false
-    $existeRegistro = Test-Path -LiteralPath $global:RutaRegistro
-    if ($existeRegistro) {
-        $regPrueba = Get-ItemProperty -Path $global:RutaRegistro -Name "PruebaUtilizada" -ErrorAction SilentlyContinue
-        if ($null -ne $regPrueba -and $regPrueba.PruebaUtilizada -eq "SI") {
-            $pruebaUsada = $true
+    $vencimientoActual = [datetime]"2000-01-01"
+    $datosPrevios = Leer-PayloadGuardado
+    if ($null -ne $datosPrevios) {
+        $pruebaUsada = $datosPrevios.PruebaUsada
+        if ($datosPrevios.VencimientoTexto -ne "PERMANENTE") {
+            try { $vencimientoActual = [datetime]::ParseExact($datosPrevios.VencimientoTexto, "yyyy-MM-dd", [System.Globalization.CultureInfo]::InvariantCulture) } catch { }
         }
     }
 
-    if ($intentoClave -eq $global:ClavePrueba) {
-        if ($pruebaUsada -eq $true) {
-            [void][System.Windows.Forms.MessageBox]::Show("La clave de prueba ya fue utilizada en este equipo. Debes utilizar una clave de renovacion o permanente.", "Prueba Agotada", 0, [System.Windows.Forms.MessageBoxIcon]::Warning)
-            return $false
-        }
-
-        $nuevaFecha = $fechaActual.AddMonths(1)
-        $fechaTexto = $nuevaFecha.ToString("dd-MM-yyyy")
-        $valorRegistro = $nuevaFecha.ToString("yyyy-MM-dd")
-        $tipoRegistro = "Prueba (1 Mes)"
-        $mensajeExito = "¡Clave de prueba aceptada! Licencia activada por 1 mes (Vence: $fechaTexto)."
-    
-    } elseif ($intentoClave -eq $global:ClaveTresMeses) {
-        $nuevaFecha = $fechaActual.AddMonths(3)
-        $fechaTexto = $nuevaFecha.ToString("dd-MM-yyyy")
-        $valorRegistro = $nuevaFecha.ToString("yyyy-MM-dd")
-        $tipoRegistro = "Basica (3 Meses)"
-        $mensajeExito = "¡Clave aceptada! Licencia renovada por 3 meses (Vence: $fechaTexto)."
-    
-    } elseif ($intentoClave -eq $global:ClaveDoceMeses) {
-        $nuevaFecha = $fechaActual.AddMonths(12)
-        $fechaTexto = $nuevaFecha.ToString("dd-MM-yyyy")
-        $valorRegistro = $nuevaFecha.ToString("yyyy-MM-dd")
-        $tipoRegistro = "VIP (12 Meses)"
-        $mensajeExito = "¡Clave VIP aceptada! Licencia renovada por 12 meses (Vence: $fechaTexto)."
-    
-    } elseif ($intentoClave -eq $global:ClavePermanente) {
-        $valorRegistro = "PERMANENTE"
-        $tipoRegistro = "PERMANENTE"
-        $mensajeExito = "¡Activacion completa! La aplicacion ha sido desbloqueada de forma PERMANENTE."
-    
-    } else {
+    if ($plan.EsPrueba -and $pruebaUsada) {
+        [void][System.Windows.Forms.MessageBox]::Show("La clave de prueba ya fue utilizada en este equipo. Debes utilizar una clave de renovacion o permanente.", "Prueba Agotada", 0, [System.Windows.Forms.MessageBoxIcon]::Warning)
         return $false
     }
 
-    if ($existeRegistro -eq $false) { New-Item -Path $global:RutaRegistro -Force | Out-Null }
-    
-    New-ItemProperty -Path $global:RutaRegistro -Name "Vencimiento" -Value $valorRegistro -PropertyType String -Force | Out-Null
-    New-ItemProperty -Path $global:RutaRegistro -Name "Tipo" -Value $tipoRegistro -PropertyType String -Force | Out-Null
-
-    if ($intentoClave -eq $global:ClavePrueba) {
-        New-ItemProperty -Path $global:RutaRegistro -Name "PruebaUtilizada" -Value "SI" -PropertyType String -Force | Out-Null
+    if ($plan.Permanente) {
+        $valorVencimiento = "PERMANENTE"
+        $mensajeExito = "¡Activacion completa! La aplicacion ha sido desbloqueada de forma PERMANENTE."
+    } else {
+        # Renovacion desde el vencimiento actual si aun es vigente (no pierde dias)
+        $base = $fechaActual
+        if ($vencimientoActual -gt $base) { $base = $vencimientoActual }
+        $nuevaFecha = $base.AddMonths($plan.Meses)
+        $valorVencimiento = $nuevaFecha.ToString("yyyy-MM-dd")
+        $mensajeExito = "¡Clave aceptada! Licencia $($plan.Tipo) activa hasta el $($nuevaFecha.ToString('dd-MM-yyyy'))."
     }
+
+    $pruebaFlag = "NO"
+    if ($pruebaUsada -or $plan.EsPrueba) { $pruebaFlag = "SI" }
+
+    $payload = "v1|$($plan.Tipo)|$valorVencimiento|$(Get-IdMaquina)|$pruebaFlag"
+    $firma = Firmar-Payload $payload
+
+    if (-not (Test-Path -LiteralPath $global:RutaRegistro)) { New-Item -Path $global:RutaRegistro -Force | Out-Null }
+    New-ItemProperty -Path $global:RutaRegistro -Name "Datos" -Value $payload -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path $global:RutaRegistro -Name "Firma" -Value $firma -PropertyType String -Force | Out-Null
+    New-ItemProperty -Path $global:RutaRegistro -Name "SelloFecha" -Value (Get-Date).ToString("yyyy-MM-dd") -PropertyType String -Force | Out-Null
+
+    # Limpiar valores en texto plano de versiones anteriores
+    Remove-ItemProperty -Path $global:RutaRegistro -Name "Vencimiento" -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path $global:RutaRegistro -Name "Tipo" -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path $global:RutaRegistro -Name "PruebaUtilizada" -ErrorAction SilentlyContinue
 
     [void][System.Windows.Forms.MessageBox]::Show($mensajeExito, "Activacion Exitosa", 0, [System.Windows.Forms.MessageBoxIcon]::Information)
     return $true
@@ -105,6 +171,9 @@ function Procesar-Clave ($intentoClave) {
 
 # --- CONTROL DE ARRANQUE SEGURO ---
 $infoLicencia = Leer-Licencia
+if ($global:AvisoLicencia -ne "") {
+    [void][System.Windows.Forms.MessageBox]::Show($global:AvisoLicencia, "Licencia Alterada", 0, [System.Windows.Forms.MessageBoxIcon]::Warning)
+}
 $fechaActual = Get-Date
 $estaVencido = ($fechaActual -gt $infoLicencia.Vencimiento)
 $arrancarApp = $true
@@ -170,6 +239,23 @@ if ($arrancarApp -eq $true) {
     $script:LibreriasPDFCargadas = $false
     $script:ToposStats = $null
     $script:OnProgresoTopos = $null
+    $script:RutaLogVigilancia = Join-Path $env:TEMP 'GDP_Vigilancia.log'
+
+    function Escribir-LogVigilancia {
+        param([string]$Texto)
+        try {
+            $linea = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Texto
+            if (Test-Path -LiteralPath $script:RutaLogVigilancia) {
+                $info = Get-Item -LiteralPath $script:RutaLogVigilancia
+                if ($info.Length -gt 1048576) {
+                    $destino = $script:RutaLogVigilancia + '.old'
+                    if (Test-Path -LiteralPath $destino) { Remove-Item -LiteralPath $destino -Force }
+                    Move-Item -LiteralPath $script:RutaLogVigilancia -Destination $destino -Force
+                }
+            }
+            Add-Content -LiteralPath $script:RutaLogVigilancia -Value $linea -Encoding UTF8
+        } catch {}
+    }
 
     function Inicializar-EstadisticasTopos {
         $script:ToposStats = @{
@@ -187,6 +273,7 @@ if ($arrancarApp -eq $true) {
         if ($null -ne $script:ToposStats -and $null -ne $script:ToposStats.Mensajes) {
             [void]$script:ToposStats.Mensajes.Add($Texto)
         }
+        if ($Texto.StartsWith('[VIGILANCIA]')) { Escribir-LogVigilancia $Texto }
     }
 
     function Test-EsArchivoIgnoradoTopos {
@@ -578,8 +665,10 @@ if ($arrancarApp -eq $true) {
             if ($sub.Name -like 'Rev_*') { continue }
             try {
                 if (Test-TienePdfToposEnCarpeta $sub.FullName) {
+                    Add-MensajeTopos ("[VIGILANCIA] Procesando por vigilancia: " + $sub.Name)
                     if ($null -ne $script:OnProgresoTopos) { & $script:OnProgresoTopos ("Procesando por vigilancia: " + $sub.Name) 0 }
                     Procesar-SubcarpetaTopos $sub
+                    Add-MensajeTopos ("[VIGILANCIA] Vigilancia al día: " + $sub.Name)
                     if ($null -ne $script:OnProgresoTopos) { & $script:OnProgresoTopos ("Vigilancia al día: " + $sub.Name) 100 }
                 } else {
                     foreach ($archivo in @(Get-ChildItem -LiteralPath $sub.FullName -File -Force -ErrorAction SilentlyContinue)) {
@@ -676,8 +765,10 @@ if ($arrancarApp -eq $true) {
                 if ($rutaDestino -and (Test-Path -LiteralPath $rutaDestino -PathType Container)) {
                     if ($null -eq $script:ToposStats) { Inicializar-EstadisticasTopos }
                     if ($null -ne $global:OnProgresoVigilancia) { $script:OnProgresoTopos = $global:OnProgresoVigilancia }
+                    Add-MensajeTopos ("[VIGILANCIA] Procesando por vigilancia: " + (Split-Path $rutaDestino -Leaf))
                     if ($null -ne $script:OnProgresoTopos) { & $script:OnProgresoTopos ("Procesando por vigilancia: " + (Split-Path $rutaDestino -Leaf)) 0 }
                     Procesar-SubcarpetaTopos (Get-Item -LiteralPath $rutaDestino)
+                    Add-MensajeTopos ("[VIGILANCIA] Vigilancia al día: " + (Split-Path $rutaDestino -Leaf))
                     if ($null -ne $script:OnProgresoTopos) { & $script:OnProgresoTopos ("Vigilancia al día: " + (Split-Path $rutaDestino -Leaf)) 100 }
                 }
             } catch {
@@ -965,7 +1056,7 @@ if ($arrancarApp -eq $true) {
     $btnSepararPDF = New-Object System.Windows.Forms.Button
     $btnSepararPDF.Location = New-Object System.Drawing.Point(60, 670)
     $btnSepararPDF.Size = New-Object System.Drawing.Size(320, 45)
-    $btnSepararPDF.Text = "7. SEPARAR PÁGINAS DE PDF"
+    $btnSepararPDF.Text = "7. SEPARAR PDF (GRUPOS DE HOJAS)"
     $btnSepararPDF.Font = $fontBtn
     $btnSepararPDF.BackColor = [System.Drawing.Color]::FromArgb(76, 175, 80)
     $btnSepararPDF.FlatStyle = "Flat"
@@ -986,15 +1077,24 @@ if ($arrancarApp -eq $true) {
             return
         }
 
+        $hojasPorArchivoStr = [Microsoft.VisualBasic.Interaction]::InputBox("¿De cuantas hojas sera cada archivo a separar? (1 = una hoja por archivo):", "Hojas por Archivo", "1")
+        if (-not $hojasPorArchivoStr) { return }
+
+        $hojasPorArchivo = 0
+        if ((-not [int]::TryParse($hojasPorArchivoStr, [ref]$hojasPorArchivo)) -or $hojasPorArchivo -lt 1) {
+            [void][System.Windows.Forms.MessageBox]::Show("La cantidad de hojas debe ser un numero entero mayor o igual a 1.", "Error", 0, [System.Windows.Forms.MessageBoxIcon]::Error)
+            return
+        }
+
         $prefijoSalida = [Microsoft.VisualBasic.Interaction]::InputBox("Ingresa el prefijo para el nombre de salida:", "Prefijo de Salida", "1002-03-C-CC-001-1400-CA-RS-")
         if (-not $prefijoSalida) { return }
 
-        $numeroInicioStr = [Microsoft.VisualBasic.Interaction]::InputBox("Número de inicio correlativo:", "Número Inicial", "650")
-        if (-not $numeroInicioStr) { return }
+        $sufijoStr = [Microsoft.VisualBasic.Interaction]::InputBox("Sufijo: numero correlativo inicial.`nEjemplo: 1 dara 00001, luego 00002, 00003, etc. (avanza por archivo, no por hoja):", "Sufijo / Correlativo Inicial", "1")
+        if (-not $sufijoStr) { return }
 
         $numeroInicio = 0
-        if (-not [int]::TryParse($numeroInicioStr, [ref]$numeroInicio)) {
-            [void][System.Windows.Forms.MessageBox]::Show("El número de inicio debe ser un número entero válido.", "Error", 0, [System.Windows.Forms.MessageBoxIcon]::Error)
+        if ((-not [int]::TryParse($sufijoStr, [ref]$numeroInicio)) -or $numeroInicio -lt 0) {
+            [void][System.Windows.Forms.MessageBox]::Show("El sufijo debe ser un numero entero valido (0 o mayor).", "Error", 0, [System.Windows.Forms.MessageBoxIcon]::Error)
             return
         }
 
@@ -1042,31 +1142,40 @@ if ($arrancarApp -eq $true) {
             $reader = New-Object iTextSharp.text.pdf.PdfReader($archivoOriginal)
             $totalPaginas = $reader.NumberOfPages
             $paginaActual = 0
+            $totalArchivos = [int][Math]::Ceiling($totalPaginas / [double]$hojasPorArchivo)
+            $archivosGenerados = 0
+            $correlativo = $numeroInicio
 
-            for ($i = 1; $i -le $totalPaginas; $i++) {
-                $paginaActual = $i
-                $nuevoNumero = $numeroInicio + ($i - 1)
-                $nombreArchivo = "{0}{1:D5}.pdf" -f $prefijoSalida, $nuevoNumero
+            $indicePagina = 1
+            while ($indicePagina -le $totalPaginas) {
+                $paginaActual = $indicePagina
+                $nombreArchivo = "{0}{1:D5}.pdf" -f $prefijoSalida, $correlativo
                 $rutaSalida = Join-Path $carpetaDestino $nombreArchivo
 
-                # Nunca sobrescribir una pagina ya generada
+                # Nunca sobrescribir un archivo ya generado
                 if (Test-Path -LiteralPath $rutaSalida) {
                     $sufijoLibre = 1
                     do {
-                        $rutaSalida = Join-Path $carpetaDestino ("{0}{1:D5}_{2}.pdf" -f $prefijoSalida, $nuevoNumero, $sufijoLibre)
+                        $rutaSalida = Join-Path $carpetaDestino ("{0}{1:D5}_{2}.pdf" -f $prefijoSalida, $correlativo, $sufijoLibre)
                         $sufijoLibre++
                     } while (Test-Path -LiteralPath $rutaSalida)
                 }
 
+                $hastaPagina = [Math]::Min($indicePagina + $hojasPorArchivo - 1, $totalPaginas)
+                $hojasEnArchivo = ($hastaPagina - $indicePagina) + 1
+
                 $document = $null
                 $fs = $null
                 try {
-                    $document = New-Object iTextSharp.text.Document($reader.GetPageSizeWithRotation($i))
+                    $document = New-Object iTextSharp.text.Document($reader.GetPageSizeWithRotation($indicePagina))
                     $fs = New-Object System.IO.FileStream($rutaSalida, [System.IO.FileMode]::CreateNew)
                     $copy = New-Object iTextSharp.text.pdf.PdfCopy($document, $fs)
                     $document.Open()
-                    $importedPage = $copy.GetImportedPage($reader, $i)
-                    $copy.AddPage($importedPage)
+                    for ($pag = $indicePagina; $pag -le $hastaPagina; $pag++) {
+                        $paginaActual = $pag
+                        $importedPage = $copy.GetImportedPage($reader, $pag)
+                        $copy.AddPage($importedPage)
+                    }
                     $document.Close()
                     $fs.Close()
                 } finally {
@@ -1075,10 +1184,15 @@ if ($arrancarApp -eq $true) {
                     if ($null -ne $fs) { try { $fs.Dispose() } catch { } }
                 }
 
-                # Actualizar ventana emergente
-                $porcentaje = [int](($i / $totalPaginas) * 100)
+                $archivosGenerados++
+                $correlativo++
+                $indicePagina += $hojasPorArchivo
+
+                # Actualizar ventana emergente (progreso por archivos)
+                $porcentaje = [int](($archivosGenerados / $totalArchivos) * 100)
+                if ($porcentaje -gt 100) { $porcentaje = 100 }
                 $barraProgreso.Value = $porcentaje
-                $lblProgreso.Text = "Separando pagina $i de $totalPaginas ($porcentaje%)"
+                $lblProgreso.Text = "Generando archivo $archivosGenerados de $totalArchivos ($porcentaje%)"
                 [System.Windows.Forms.Application]::DoEvents()
             }
 
@@ -1087,7 +1201,7 @@ if ($arrancarApp -eq $true) {
             # Cerrar la ventana de progreso antes del mensaje final
             if (-not $formProgreso.IsDisposed) { $formProgreso.Close(); $formProgreso.Dispose() }
 
-            [void][System.Windows.Forms.MessageBox]::Show("Se han separado $totalPaginas paginas correctamente sin perdida de calidad y con correlativos perfectos.", "Exito!", 0, [System.Windows.Forms.MessageBoxIcon]::Information)
+            [void][System.Windows.Forms.MessageBox]::Show("Separacion completada.`n`nArchivos generados: $totalArchivos`nHojas por archivo: $hojasPorArchivo`nTotal de hojas procesadas: $totalPaginas`n`nCorrelativos: $numeroInicio hasta $($correlativo - 1)", "Exito!", 0, [System.Windows.Forms.MessageBoxIcon]::Information)
 
         } catch {
             [void][System.Windows.Forms.MessageBox]::Show("Ocurrio el siguiente error en la pagina ${paginaActual}:`n`n$($_.Exception.Message)", "Proceso Interrumpido", 0, [System.Windows.Forms.MessageBoxIcon]::Error)
@@ -1214,6 +1328,7 @@ if ($arrancarApp -eq $true) {
     $btnVigilar.Add_Click({
         if ($null -ne $global:WatchWatcherTopos) {
             Detener-VigilanciaTopos
+            Escribir-LogVigilancia "Vigilancia detenida."
             $script:OnProgresoTopos = $null
             $lblVigilancia.Text = "Vigilancia: DESACTIVADA"
             $btnVigilar.Text = "9  VIGILANCIA`nAUTOMÁTICA"
@@ -1281,6 +1396,7 @@ if ($arrancarApp -eq $true) {
         }
 
         Ejecutar-BarridoInicialVigilanciaTopos $raizVigilar
+        Escribir-LogVigilancia "Vigilancia ACTIVA en: $raizVigilar"
 
         $lblVigilancia.Text = "Vigilancia ACTIVA en: $raizVigilar"
         $btnVigilar.Text = "9  DETENER`nVIGILANCIA"

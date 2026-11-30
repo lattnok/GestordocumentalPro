@@ -239,6 +239,23 @@ if ($arrancarApp -eq $true) {
     $script:LibreriasPDFCargadas = $false
     $script:ToposStats = $null
     $script:OnProgresoTopos = $null
+    $script:RutaLogVigilancia = Join-Path $env:TEMP 'GDP_Vigilancia.log'
+
+    function Escribir-LogVigilancia {
+        param([string]$Texto)
+        try {
+            $linea = '{0} {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Texto
+            if (Test-Path -LiteralPath $script:RutaLogVigilancia) {
+                $info = Get-Item -LiteralPath $script:RutaLogVigilancia
+                if ($info.Length -gt 1048576) {
+                    $destino = $script:RutaLogVigilancia + '.old'
+                    if (Test-Path -LiteralPath $destino) { Remove-Item -LiteralPath $destino -Force }
+                    Move-Item -LiteralPath $script:RutaLogVigilancia -Destination $destino -Force
+                }
+            }
+            Add-Content -LiteralPath $script:RutaLogVigilancia -Value $linea -Encoding UTF8
+        } catch {}
+    }
 
     function Inicializar-EstadisticasTopos {
         $script:ToposStats = @{
@@ -256,6 +273,7 @@ if ($arrancarApp -eq $true) {
         if ($null -ne $script:ToposStats -and $null -ne $script:ToposStats.Mensajes) {
             [void]$script:ToposStats.Mensajes.Add($Texto)
         }
+        if ($Texto.StartsWith('[VIGILANCIA]')) { Escribir-LogVigilancia $Texto }
     }
 
     function Test-EsArchivoIgnoradoTopos {
@@ -647,8 +665,10 @@ if ($arrancarApp -eq $true) {
             if ($sub.Name -like 'Rev_*') { continue }
             try {
                 if (Test-TienePdfToposEnCarpeta $sub.FullName) {
+                    Add-MensajeTopos ("[VIGILANCIA] Procesando por vigilancia: " + $sub.Name)
                     if ($null -ne $script:OnProgresoTopos) { & $script:OnProgresoTopos ("Procesando por vigilancia: " + $sub.Name) 0 }
                     Procesar-SubcarpetaTopos $sub
+                    Add-MensajeTopos ("[VIGILANCIA] Vigilancia al día: " + $sub.Name)
                     if ($null -ne $script:OnProgresoTopos) { & $script:OnProgresoTopos ("Vigilancia al día: " + $sub.Name) 100 }
                 } else {
                     foreach ($archivo in @(Get-ChildItem -LiteralPath $sub.FullName -File -Force -ErrorAction SilentlyContinue)) {
@@ -745,8 +765,10 @@ if ($arrancarApp -eq $true) {
                 if ($rutaDestino -and (Test-Path -LiteralPath $rutaDestino -PathType Container)) {
                     if ($null -eq $script:ToposStats) { Inicializar-EstadisticasTopos }
                     if ($null -ne $global:OnProgresoVigilancia) { $script:OnProgresoTopos = $global:OnProgresoVigilancia }
+                    Add-MensajeTopos ("[VIGILANCIA] Procesando por vigilancia: " + (Split-Path $rutaDestino -Leaf))
                     if ($null -ne $script:OnProgresoTopos) { & $script:OnProgresoTopos ("Procesando por vigilancia: " + (Split-Path $rutaDestino -Leaf)) 0 }
                     Procesar-SubcarpetaTopos (Get-Item -LiteralPath $rutaDestino)
+                    Add-MensajeTopos ("[VIGILANCIA] Vigilancia al día: " + (Split-Path $rutaDestino -Leaf))
                     if ($null -ne $script:OnProgresoTopos) { & $script:OnProgresoTopos ("Vigilancia al día: " + (Split-Path $rutaDestino -Leaf)) 100 }
                 }
             } catch {
@@ -1306,6 +1328,7 @@ if ($arrancarApp -eq $true) {
     $btnVigilar.Add_Click({
         if ($null -ne $global:WatchWatcherTopos) {
             Detener-VigilanciaTopos
+            Escribir-LogVigilancia "Vigilancia detenida."
             $script:OnProgresoTopos = $null
             $lblVigilancia.Text = "Vigilancia: DESACTIVADA"
             $btnVigilar.Text = "9  VIGILANCIA`nAUTOMÁTICA"
@@ -1373,6 +1396,7 @@ if ($arrancarApp -eq $true) {
         }
 
         Ejecutar-BarridoInicialVigilanciaTopos $raizVigilar
+        Escribir-LogVigilancia "Vigilancia ACTIVA en: $raizVigilar"
 
         $lblVigilancia.Text = "Vigilancia ACTIVA en: $raizVigilar"
         $btnVigilar.Text = "9  DETENER`nVIGILANCIA"

@@ -24,6 +24,9 @@ if (-not $Version) {
 }
 if ($Version -notmatch '^\d+\.\d+$') { throw 'Formato de versión incorrecto. Usa por ejemplo: 9.9' }
 
+# La fuente en "archivos bat" es la única autoridad: se copia completa a la raíz.
+Copy-Item -LiteralPath $origen -Destination $copia -Force
+
 foreach ($archivo in @($origen, $copia)) {
     $texto = Get-Content -LiteralPath $archivo -Raw -Encoding UTF8
     if (-not [regex]::IsMatch($texto, $patronVersion)) { throw "No se encontró la versión en: $archivo" }
